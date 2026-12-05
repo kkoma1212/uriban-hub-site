@@ -42,7 +42,8 @@ export async function previewReady(request = fetch, wait = delay, renderLogin = 
 }
 
 function github(args) {
-  return JSON.parse(execFileSync("gh", ["api", ...args], { encoding: "utf8" }));
+  const output = execFileSync("gh", ["api", ...args], { encoding: "utf8" }).trim();
+  return output ? JSON.parse(output) : null;
 }
 
 export function recordCheck(ready, repository, runUrl, api = github) {
@@ -69,9 +70,37 @@ export function recordCheck(ready, repository, runUrl, api = github) {
   return `복구 · #${incident.number}`;
 }
 
+// The host publishes an incident-label marker during an explicit Windows shutdown.
+// Read it after the probes so a shutdown that begins during a retry is also observed.
+export async function checkHost(repository, runUrl, probe = previewReady, api = github, now = Date.now) {
+  const started = now();
+  const ready = await probe();
+  const labels = `repos/${repository}/labels`;
+  let planned = false;
+  try {
+    const pages = api(["--paginate", "--slurp", labels + "?per_page=100"]);
+    for (const label of pages.flat()) {
+      const match = /^classhub-poweroff-(\d{13})$/u.exec(label.name);
+      if (!match || label.description !== "ClassHub planned PC shutdown") continue;
+      const at = Number(match[1]);
+      if (at > now() + 60_000) continue;
+      planned = true;
+      // A successful probe long after the request can retire an abandoned marker.
+      // The timestamp in the name prevents this run from deleting a newer shutdown.
+      if (ready && at <= started - 5 * 60_000)
+        api(["--method", "DELETE", labels + "/" + label.name]);
+    }
+  } catch {
+    console.warn("PC 종료 표시를 확인할 수 없어 접속 검사 결과를 사용합니다.");
+    planned = false;
+  }
+  if (!ready && planned) return "PC 직접 종료 · 접속 알림 일시 중지";
+  return recordCheck(ready, repository, runUrl, api);
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const { GITHUB_REPOSITORY: repo, GITHUB_RUN_ID: runId, GITHUB_STEP_SUMMARY: summary } = process.env;
-  const result = recordCheck(await previewReady(), repo, `https://github.com/${repo}/actions/runs/${runId}`);
+  const result = await checkHost(repo, `https://github.com/${repo}/actions/runs/${runId}`);
   const line = "검수 사이트 접속 감시 — " + result;
   console.log(line);
   appendFileSync(summary, line + "\n");
